@@ -730,7 +730,6 @@ mode: on_apply
 |---------|----------|---------|----------|---------------------------------------------|
 | command | string   | none    | yes      | full path to external authorization command |
 | args    | []string | none    | no       | optional arguments to pass to `command`     |
-
 ### ExternalStores
 
 | Key | Type | Default | Required | Description |
@@ -754,3 +753,7 @@ mode: on_apply
 | endpoint | string | AWS default | no | Custom S3-compatible endpoint URL |
 | force_path_style | bool | false | no | Use path-style bucket addressing |
 | profile | string | SDK default | no | AWS shared configuration profile |
+
+## Web UI access policy
+
+The `access` section sets up the experimental web UI: how people sign in (`access.sign_in`), who holds each role, and which role each action needs, such as unlocking projects or locking applies. A `repos` entry's `access` key adjusts roles and permissions for matching repositories. See [web UI sign-in](experiments.md#web-ui-sign-in) and [access policy](experiments.md#access-policy) for the format and examples.

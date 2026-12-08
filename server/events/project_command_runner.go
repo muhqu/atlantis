@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/runatlantis/atlantis/server/core/config/valid"
+	"github.com/runatlantis/atlantis/server/core/locking"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
@@ -373,6 +374,25 @@ type DefaultProjectCommandRunner struct {
 	// repository is cloned, so that a committed symlink cannot point a
 	// repository-relative path at a file outside the clone.
 	VarFileAllowlistChecker *VarFileAllowlistChecker
+	// Processes knows which jobs were stopped from the web UI. A stopped
+	// job runs no further steps, and a stopped plan leaves no plan to apply.
+	// Nil means jobs can't be stopped.
+	Processes *jobs.ProcessRegistry
+	// Maintenance holds the maintenance windows set in the web UI. A
+	// project a window covers can't be applied, or planned when the window
+	// freezes plans too. Nil means there are none.
+	Maintenance *locking.Maintenance
+}
+
+// maintenanceErr returns an error when a maintenance window freezes the
+// command for the project.
+func (p *DefaultProjectCommandRunner) maintenanceErr(ctx command.ProjectContext, cmdName command.Name) error {
+	w, blocked := p.Maintenance.Blocking(cmdName, ctx.Pull.BaseRepo, ctx.RepoRelDir, ctx.Workspace, ctx.ProjectName)
+	if !blocked {
+		return nil
+	}
+	ctx.Log.Info("rejecting %q for dir %q workspace %q, maintenance window %q by %q is active", cmdName.String(), ctx.RepoRelDir, ctx.Workspace, w.ID, w.By)
+	return errors.New(w.Explain(cmdName))
 }
 
 // checkVarFilesResolved rejects comment var-file arguments that resolve, with
@@ -400,6 +420,9 @@ func (p *DefaultProjectCommandRunner) workingDirLockMetadata(ctx command.Project
 
 // Plan runs terraform plan for the project described by ctx.
 func (p *DefaultProjectCommandRunner) Plan(ctx command.ProjectContext) command.ProjectCommandOutput {
+	if err := p.maintenanceErr(ctx, command.Plan); err != nil {
+		return command.ProjectCommandOutput{Error: err}
+	}
 	planSuccess, failure, err := p.doPlan(ctx)
 	return command.ProjectCommandOutput{
 		PlanSuccess: planSuccess,
@@ -420,6 +443,9 @@ func (p *DefaultProjectCommandRunner) PolicyCheck(ctx command.ProjectContext) co
 
 // Apply runs terraform apply for the project described by ctx.
 func (p *DefaultProjectCommandRunner) Apply(ctx command.ProjectContext) command.ProjectCommandOutput {
+	if err := p.maintenanceErr(ctx, command.Apply); err != nil {
+		return command.ProjectCommandOutput{Error: err}
+	}
 	applyOut, applyURL, failure, err := p.doApply(ctx)
 	return command.ProjectCommandOutput{
 		Failure:         failure,
@@ -449,6 +475,9 @@ func (p *DefaultProjectCommandRunner) Version(ctx command.ProjectContext) comman
 
 // Import runs terraform import for the project described by ctx.
 func (p *DefaultProjectCommandRunner) Import(ctx command.ProjectContext) command.ProjectCommandOutput {
+	if err := p.maintenanceErr(ctx, command.Import); err != nil {
+		return command.ProjectCommandOutput{Error: err}
+	}
 	importSuccess, failure, err := p.doImport(ctx)
 	return command.ProjectCommandOutput{
 		ImportSuccess: importSuccess,
@@ -459,6 +488,9 @@ func (p *DefaultProjectCommandRunner) Import(ctx command.ProjectContext) command
 
 // StateRm runs terraform state rm for the project described by ctx.
 func (p *DefaultProjectCommandRunner) StateRm(ctx command.ProjectContext) command.ProjectCommandOutput {
+	if err := p.maintenanceErr(ctx, command.State); err != nil {
+		return command.ProjectCommandOutput{Error: err}
+	}
 	stateRmSuccess, failure, err := p.doStateRm(ctx)
 	return command.ProjectCommandOutput{
 		StateRmSuccess: stateRmSuccess,
@@ -892,6 +924,15 @@ func (p *DefaultProjectCommandRunner) doPlan(ctx command.ProjectContext) (*model
 
 	outputs, err := p.runSteps(ctx.Steps, ctx, projAbsPath)
 
+	// A stopped plan fails even when Terraform finished before the
+	// interrupt arrived, and its plan file is removed, so nothing from it
+	// can be applied.
+	if stopErr := p.Processes.Err(ctx.JobID); stopErr != nil {
+		p.discardStoppedPlan(ctx, projAbsPath)
+		if err == nil {
+			err = stopErr
+		}
+	}
 	if err != nil {
 		if unlockErr := lockAttempt.UnlockFn(); unlockErr != nil {
 			ctx.Log.Err("error unlocking state after plan error: %v", unlockErr)
@@ -915,6 +956,26 @@ func (p *DefaultProjectCommandRunner) doPlan(ctx command.ProjectContext) (*model
 		MergedAgain:     mergedAgain,
 		PlanHash:        planHash,
 	}, "", nil
+}
+
+// discardStoppedPlan removes the plan file of a stopped plan, locally and in
+// the plan store.
+func (p *DefaultProjectCommandRunner) discardStoppedPlan(ctx command.ProjectContext, projAbsPath string) {
+	ctx.Log.Info("discarding the plan because the job was stopped")
+	if err := p.WorkingDir.DeletePlan(ctx.Log, ctx.Pull.BaseRepo, ctx.Pull, ctx.Workspace, ctx.RepoRelDir, ctx.ProjectName); err != nil {
+		ctx.Log.Err("deleting the plan of a stopped job: %s", err)
+	}
+	if p.PlanStore == nil {
+		return
+	}
+	planPath, err := safePlanFilePath(ctx, projAbsPath)
+	if err != nil {
+		ctx.Log.Err("finding the plan of a stopped job: %s", err)
+		return
+	}
+	if err := p.PlanStore.Remove(ctx, planPath); err != nil {
+		ctx.Log.Err("removing the plan of a stopped job from the plan store: %s", err)
+	}
 }
 
 // planStagePlanHash hashes the convention plan file the built-in plan step
@@ -1233,6 +1294,10 @@ func (p *DefaultProjectCommandRunner) runSteps(steps []valid.Step, ctx command.P
 
 	envs := make(map[string]string)
 	for _, step := range steps {
+		// A job stopped from the web UI runs no further steps.
+		if err := p.Processes.Err(ctx.JobID); err != nil {
+			return outputs, err
+		}
 		var out string
 		var err error
 		switch step.StepName {

@@ -152,11 +152,12 @@ type UserConfig struct {
 	Webhooks                   []WebhookConfig `mapstructure:"webhooks" flag:"false"`
 	WebhookHttpHeaders         string          `mapstructure:"webhook-http-headers"`
 	WebBasicAuth               bool            `mapstructure:"web-basic-auth"`
-	WebUsername                string          `mapstructure:"web-username"`
-	WebPassword                string          `mapstructure:"web-password"`
-	WriteGitCreds              bool            `mapstructure:"write-git-creds"`
-	WebsocketCheckOrigin       bool            `mapstructure:"websocket-check-origin"`
-	UseTFPluginCache           bool            `mapstructure:"use-tf-plugin-cache"`
+	// Web UI sign-in. These apply to the web-ui experiment's pages at /ui.
+	WebUsername          string `mapstructure:"web-username"`
+	WebPassword          string `mapstructure:"web-password"`
+	WriteGitCreds        bool   `mapstructure:"write-git-creds"`
+	WebsocketCheckOrigin bool   `mapstructure:"websocket-check-origin"`
+	UseTFPluginCache     bool   `mapstructure:"use-tf-plugin-cache"`
 
 	// Experiments grants server-only permissions for experimental settings and routes.
 	Experiments []string `mapstructure:"experiments"`

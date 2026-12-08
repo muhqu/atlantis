@@ -14,6 +14,7 @@ import (
 	"github.com/drmaxgit/go-azuredevops/azuredevops"
 	"github.com/google/go-github/v93/github"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
+	"github.com/runatlantis/atlantis/server/core/locking"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/events/vcs"
@@ -137,8 +138,35 @@ type DefaultCommandRunner struct {
 	PostWorkflowHooksCommandRunner PostWorkflowHooksCommandRunner        `validate:"required"`
 	PullStatusFetcher              PullStatusFetcher                     `validate:"required"`
 	TeamAllowlistChecker           command.TeamAllowlistChecker          `validate:"required"`
-	VarFileAllowlistChecker        *VarFileAllowlistChecker              `validate:"required"`
-	CommitStatusUpdater            CommitStatusUpdater                   `validate:"required"`
+	// CommentAccess applies the web access policy's unlock rule to
+	// "atlantis unlock" comments when the policy asks for it. Optional.
+	CommentAccess           CommentAccessChecker
+	VarFileAllowlistChecker *VarFileAllowlistChecker `validate:"required"`
+	CommitStatusUpdater     CommitStatusUpdater      `validate:"required"`
+	// Maintenance holds the maintenance windows set in the web UI. Commands
+	// that a repo-wide window freezes are rejected here, before cloning;
+	// windows for one project are checked by the project command runner.
+	// Nil means there are none.
+	Maintenance *locking.Maintenance
+}
+
+// rejectedByMaintenance comments and returns true when a repo-wide
+// maintenance window freezes the command in the pull request's repository.
+func (c *DefaultCommandRunner) rejectedByMaintenance(ctx *command.Context, cmdName command.Name) bool {
+	w, blocked := c.Maintenance.BlockingRepo(cmdName, ctx.Pull.BaseRepo)
+	if !blocked {
+		return false
+	}
+	ctx.Log.Info("rejecting %q, maintenance window %q by %q is active", cmdName.String(), w.ID, w.By)
+	msg := fmt.Sprintf("```\nError: %s\n```", w.Explain(cmdName))
+	commentCmd := cmdName
+	if commentCmd == command.Autoplan {
+		commentCmd = command.Plan
+	}
+	if err := c.VCSClient.CreateComment(ctx.Log, ctx.Pull.BaseRepo, ctx.Pull.Num, msg, commentCmd.String()); err != nil {
+		ctx.Log.Err("unable to comment on pull request: %s", err)
+	}
+	return true
 }
 
 // RunAutoplanCommand runs plan and policy_checks when a pull request is opened or updated.
@@ -208,6 +236,10 @@ func (c *DefaultCommandRunner) RunAutoplanCommand(baseRepo models.Repo, headRepo
 		}
 	}
 
+	if c.rejectedByMaintenance(ctx, command.Autoplan) {
+		return
+	}
+
 	ctx.Log.Info("Running autoplan...")
 	cmd := &CommentCommand{
 		Name: command.Autoplan,
@@ -254,6 +286,79 @@ func (c *DefaultCommandRunner) commentUserDoesNotHavePermissions(baseRepo models
 	if err := c.VCSClient.CreateComment(c.Logger, baseRepo, pullNum, errMsg, ""); err != nil {
 		c.Logger.Err("unable to comment on pull request: %s", err)
 	}
+}
+
+// CommentAccessChecker is the part of the web access policy that applies to
+// pull request comments.
+type CommentAccessChecker interface {
+	// EnforceInPRComments reports whether comments are checked at all.
+	EnforceInPRComments() bool
+	// GitHubTeamRules lists the team slugs the policy names for an org.
+	GitHubTeamRules(org string) []string
+	// AllowsCommenterUnlock reports whether a commenter, identified by their
+	// login on the VCS of kind vcsKind (github, gitlab, or gitea) and groups
+	// such as "github:org/team", may unlock projects in the repo, and which
+	// role unlocking needs there.
+	AllowsCommenterUnlock(repoID, vcsKind, login string, groups []string) (bool, string)
+}
+
+// commenterMayUnlock applies the access policy to an "atlantis unlock"
+// comment. Child-team membership counts for the parent team, as it does for
+// the team allowlist.
+func (c *DefaultCommandRunner) commenterMayUnlock(logger logging.SimpleLogging, repo models.Repo, pullNum int, user *models.User) bool {
+	if c.CommentAccess == nil || !c.CommentAccess.EnforceInPRComments() {
+		return true
+	}
+	if len(user.Teams) == 0 {
+		if err := c.fetchUserTeams(logger, repo, user); err != nil {
+			logger.Warn("unable to fetch teams for %q to check the access policy: %s", user.Username, err)
+		}
+	}
+	member := map[string]bool{}
+	for _, t := range user.Teams {
+		member[strings.ToLower(t)] = true
+	}
+	kind := commentVCSKind(repo.VCSHost.Type)
+	for _, ruled := range c.CommentAccess.GitHubTeamRules(repo.Owner) {
+		if kind != "github" {
+			break
+		}
+		if member[strings.ToLower(ruled)] {
+			continue
+		}
+		descendants, err := fetchDescendantTeams(c.VCSClient, logger, repo, ruled, 20)
+		if err != nil {
+			logger.Warn("unable to fetch child teams of %q: %s", ruled, err)
+			continue
+		}
+		for _, d := range descendants {
+			if member[strings.ToLower(d)] {
+				member[strings.ToLower(ruled)] = true
+				break
+			}
+		}
+	}
+	groups := make([]string, 0, len(member))
+	for t := range member {
+		switch kind {
+		case "github":
+			groups = append(groups, "github:"+repo.Owner+"/"+t)
+		case "gitlab":
+			// GitLab reports the full paths of the configured groups.
+			groups = append(groups, "gitlab:"+t)
+		}
+	}
+	repoID := repo.VCSHost.Hostname + "/" + repo.FullName
+	allowed, need := c.CommentAccess.AllowsCommenterUnlock(repoID, kind, user.Username, groups)
+	if allowed {
+		return true
+	}
+	logger.Info("access policy denied unlock comment user=%q repo=%q need=%q", user.Username, repoID, need)
+	msg := fmt.Sprintf("```\nError: User @%s does not have permission to unlock projects in this repository. Unlocking needs the %s role in Atlantis's access policy.\n```", user.Username, need)
+	if err := c.VCSClient.CreateComment(logger, repo, pullNum, msg, ""); err != nil {
+		c.Logger.Err("unable to comment on pull request: %s", err)
+	}
+	return false
 }
 
 // fetchDescendantTeams fetches all descendant team slugs for the given team up to maxDepth
@@ -513,6 +618,10 @@ func (c *DefaultCommandRunner) RunCommentCommand(baseRepo models.Repo, maybeHead
 		return
 	}
 
+	if cmd.Name == command.Unlock && !c.commenterMayUnlock(ctx.Log, baseRepo, pullNum, &user) {
+		return
+	}
+
 	cmdRunner := buildCommentCommandRunner(c, cmd.CommandName())
 	targetInitiallyIgnored := shouldSkipPreWorkflowHooks(ctx, cmdRunner, cmd)
 	if targetInitiallyIgnored {
@@ -520,6 +629,9 @@ func (c *DefaultCommandRunner) RunCommentCommand(baseRepo models.Repo, maybeHead
 	}
 
 	if !c.validateCommentCommand(ctx, baseRepo, pullNum, user, cmd, !targetInitiallyIgnored) {
+		return
+	}
+	if !targetInitiallyIgnored && c.rejectedByMaintenance(ctx, cmd.Name) {
 		return
 	}
 
@@ -744,3 +856,18 @@ func (c *DefaultCommandRunner) logPanics(baseRepo models.Repo, pullNum int, logg
 }
 
 var automergeComment = `Automatically merging because all plans have been successfully applied.`
+
+// commentVCSKind names the VCS the access policy matches commenters on, or ""
+// for a VCS people can't sign in to the web UI with, whose commenters are then
+// matched by neither login nor groups.
+func commentVCSKind(t models.VCSHostType) string {
+	switch t {
+	case models.Github:
+		return "github"
+	case models.Gitlab:
+		return "gitlab"
+	case models.Gitea:
+		return "gitea"
+	}
+	return ""
+}

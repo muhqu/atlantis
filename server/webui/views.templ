@@ -1,0 +1,1560 @@
+// Copyright 2026 The Atlantis Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package webui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/runatlantis/atlantis/server/webauth"
+)
+
+// meta is the data every page shares.
+type meta struct {
+	Title    string
+	Nav      string
+	Base     string
+	Now      time.Time
+	Instance Instance
+	Caps      Capabilities
+	Principal *webauth.Principal
+	can       func(webauth.Action, string) bool
+	canStop   func(Job) bool
+	// SignOut is true when users sign in on Atlantis's own pages.
+	SignOut bool
+	Flash   string
+	Crumbs   []crumb
+	Counts   navCounts
+}
+
+type crumb struct {
+	Label string
+	Href  string
+}
+
+type navCounts struct {
+	Pulls int
+	Locks int
+	Jobs  int
+	// Drifted is the number of projects whose latest drift check found
+	// changes.
+	Drifted int
+}
+
+func (m meta) url(path string) templ.SafeURL {
+	return templ.SafeURL(m.Base + "/ui" + path)
+}
+
+// CanUnlock reports whether the user may unlock projects in a repository.
+func (m meta) CanUnlock(repo Repository) bool {
+	return m.can != nil && m.can(webauth.ActionUnlock, repoID(repo))
+}
+
+// CanUnlockAny reports whether the user may unlock at least one of the locks.
+func (m meta) CanUnlockAny(locks []Lock) bool {
+	for _, l := range locks {
+		if m.CanUnlock(l.Repo) {
+			return true
+		}
+	}
+	return false
+}
+
+// CanStop reports whether the user may stop the job now: it is still
+// running, nobody stopped it yet, and the user's role allows it there.
+func (m meta) CanStop(j Job) bool {
+	return j.Stoppable() && m.canStop != nil && m.canStop(j)
+}
+
+// CanMaintain reports whether the user may start and end maintenance
+// windows.
+func (m meta) CanMaintain() bool {
+	return m.can != nil && m.can(webauth.ActionMaintenance, "")
+}
+
+// CanLockApplies reports whether the user may lock and unlock applies.
+func (m meta) CanLockApplies() bool {
+	return m.can != nil && m.can(webauth.ActionLockApplies, "")
+}
+
+func signedInWith(p *webauth.Principal) string {
+	switch {
+	case p == nil:
+		return ""
+	case p.Provider == "none":
+		return "Web sign-in is off"
+	case p.Provider == "basic":
+		return "Basic auth · " + p.Role.String()
+	case p.Provider == "oidc":
+		return "Single sign-on · " + p.Role.String()
+	case p.Provider == "github":
+		return "GitHub · " + p.Role.String()
+	case p.Provider == "gitlab":
+		return "GitLab · " + p.Role.String()
+	case p.Provider == "gitea":
+		return "Gitea · " + p.Role.String()
+	case p.Provider == "google":
+		return "Google · " + p.Role.String()
+	case p.Provider == "proxy":
+		return "Proxy sign-in · " + p.Role.String()
+	}
+	return p.Provider + " · " + p.Role.String()
+}
+
+func (m meta) asset(name string) string {
+	return m.Base + "/ui/static/" + name + "?v=" + assetVersion
+}
+
+templ layout(m meta) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<meta name="htmx-config" content='{"includeIndicatorCSS":false}'/>
+			<title>{ m.Title } · Atlantis</title>
+			<link rel="icon" type="image/png" href={ m.asset("favicon.png") }/>
+			<link rel="stylesheet" href={ m.asset("app.css") }/>
+			<script src={ m.asset("htmx.min.js") } defer></script>
+			<script src={ m.asset("app.js") } type="module"></script>
+		</head>
+		<body>
+			<div class="app">
+				<aside class="rail">
+					<a class="brand" href={ m.url("") }>
+						@brandMark(m)
+						Atlantis
+					</a>
+					<div class="fleet-mini" aria-label="This replica">
+						<div class="row"><span>Database</span>
+							if m.Instance.DatabaseOK {
+								<span class="pill ok">{ m.Instance.LockingBackend }</span>
+							} else {
+								<span class="pill bad">Unreachable</span>
+							}
+						</div>
+						<div class="row"><span>Replica</span>
+							if m.Instance.ShuttingDown {
+								<span class="pill warn">Draining</span>
+							} else {
+								<span class="pill ok">Serving</span>
+							}
+						</div>
+					</div>
+					<nav class="nav" aria-label="Main">
+						@navLink(m, "overview", "", "Overview", "home", 0)
+						@navLink(m, "pulls", "/pulls", "Pull requests", "pr", m.Counts.Pulls)
+						@navLink(m, "locks", "/locks", "Locks", "lock", m.Counts.Locks)
+						@navLink(m, "jobs", "/jobs", "Jobs", "jobs", m.Counts.Jobs)
+						@navLink(m, "drift", "/drift", "Drift", "drift", m.Counts.Drifted)
+						<div class="group">Operate</div>
+						@navLink(m, "replica", "/replica", "This replica", "server", 0)
+						@navLink(m, "access", "/access", "Access", "key", 0)
+					</nav>
+					<div class="me">
+						<span class="avatar" aria-hidden="true">{ initials(m.Principal.DisplayName()) }</span>
+						<span class="who">
+							if m.Principal.DisplayName() != "" {
+								{ m.Principal.DisplayName() }
+							} else {
+								Anonymous
+							}
+							<small>{ signedInWith(m.Principal) }</small>
+						</span>
+						if m.SignOut {
+							<form method="post" action={ m.url("/logout") }>
+								<button class="btn sm" type="submit">Sign out</button>
+							</form>
+						}
+					</div>
+				</aside>
+				<div class="main">
+					<header class="bar">
+						<nav class="crumbs" aria-label="Breadcrumb">
+							for i, c := range m.Crumbs {
+								if i < len(m.Crumbs)-1 {
+									<a href={ templ.SafeURL(c.Href) }>{ c.Label }</a>
+									<span class="sep" aria-hidden="true">/</span>
+								} else {
+									<span aria-current="page">{ c.Label }</span>
+								}
+							}
+						</nav>
+						<span class="spacer"></span>
+						<button class="kbtn" type="button" data-palette aria-label="Search or jump to (Command K)">
+							@icon("search")
+							<span>Search or jump to</span>
+							<kbd>⌘K</kbd>
+						</button>
+						<button class="iconbtn" type="button" data-theme-toggle aria-label="Switch between light and dark">
+							@icon("moon")
+						</button>
+					</header>
+					if m.Flash != "" {
+						<div class="flash" role="status">{ m.Flash }</div>
+					}
+					<main class="view" id="view">
+						{ children... }
+					</main>
+				</div>
+			</div>
+			<template id="palette-items">
+				<a href={ m.url("") } data-kind="Page">Overview</a>
+				<a href={ m.url("/pulls") } data-kind="Page">Pull requests</a>
+				<a href={ m.url("/locks") } data-kind="Page">Locks</a>
+				<a href={ m.url("/jobs") } data-kind="Page">Jobs</a>
+				<a href={ m.url("/drift") } data-kind="Page">Drift</a>
+				<a href={ m.url("/replica") } data-kind="Page">This replica</a>
+				<a href={ m.url("/access") } data-kind="Page">Access</a>
+			</template>
+		</body>
+	</html>
+}
+
+templ navLink(m meta, key, path, label, iconName string, count int) {
+	<a
+		href={ m.url(path) }
+		if m.Nav == key {
+			aria-current="page"
+		}
+	>
+		@icon(iconName)
+		{ label }
+		if count > 0 {
+			<span class="count">{ itoa(count) }</span>
+		}
+	</a>
+}
+
+templ brandMark(m meta) {
+	<img class="brandmark" src={ m.asset("atlantis-icon.png") } width="28" height="28" alt=""/>
+}
+
+templ icon(name string) {
+	<svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+		switch name {
+			case "home":
+				<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"></path>
+			case "pr":
+				<circle cx="6" cy="6" r="2.5"></circle>
+				<circle cx="6" cy="18" r="2.5"></circle>
+				<circle cx="18" cy="18" r="2.5"></circle>
+				<path d="M6 8.5v7M18 15.5V9a3 3 0 0 0-3-3h-4"></path>
+			case "lock":
+				<rect x="4.5" y="10.5" width="15" height="10" rx="2"></rect>
+				<path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"></path>
+			case "jobs":
+				<path d="M4 6h16M4 12h10M4 18h6"></path>
+			case "server":
+				<rect x="3" y="4" width="18" height="7" rx="1.5"></rect>
+				<rect x="3" y="13" width="18" height="7" rx="1.5"></rect>
+				<path d="M7 7.5h.01M7 16.5h.01"></path>
+			case "search":
+				<circle cx="11" cy="11" r="7"></circle>
+				<path d="m20 20-4-4"></path>
+			case "moon":
+				<path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"></path>
+			case "key":
+				<circle cx="8" cy="15" r="4"></circle>
+				<path d="m11 12 9-9M17 6l3 3M14 9l2 2"></path>
+			case "drift":
+				<path d="M3 8c3-3 6 3 9 0s6 3 9 0M3 16c3-3 6 3 9 0s6 3 9 0"></path>
+			case "db":
+				<ellipse cx="12" cy="6" rx="7" ry="3"></ellipse>
+				<path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"></path>
+		}
+	</svg>
+}
+
+templ pill(t tone, label string) {
+	<span class={ "pill", string(t) }>
+		if t != toneNeutral {
+			<span class="dot"></span>
+		}
+		{ label }
+	</span>
+}
+
+templ statePill(s ProjectState) {
+	@pill(describeState(s).Tone, describeState(s).Label)
+}
+
+templ ledger(c Changes) {
+	if !c.Known {
+		<span class="ledger unknown" title="Plan output is not available on this replica">—<span class="sr-only">Plan output not available</span></span>
+	} else {
+		<span class="ledger" aria-label={ fmt.Sprintf("%d to add, %d to change, %d to destroy", c.Add, c.Change+c.Import+c.Forget, c.Destroy) }>
+			<span class="a">+{ itoa(c.Add) }</span>
+			<span class="c">~{ itoa(c.Change + c.Import + c.Forget) }</span>
+			<span class="d">-{ itoa(c.Destroy) }</span>
+			if c.Total() > 0 {
+				{{ a, ch, d := ledgerWidths(c, 74) }}
+				<svg class="lbar" width="74" height="6" viewBox="0 0 74 6" aria-hidden="true">
+					<rect class="lb-bg" width="74" height="6" rx="3"></rect>
+					<rect class="lb-a" width={ itoa(a) } height="6"></rect>
+					<rect class="lb-c" x={ itoa(a) } width={ itoa(ch) } height="6"></rect>
+					<rect class="lb-d" x={ itoa(a + ch) } width={ itoa(d) } height="6"></rect>
+				</svg>
+			}
+		</span>
+	}
+}
+
+templ projectDots(p PullRequest) {
+	<span class="projdots" aria-label={ fmt.Sprintf("%d projects", len(p.Projects)) }>
+		for _, proj := range p.Projects {
+			<i class={ string(describeState(proj.State).Tone) } title={ projectLabel(proj) + ": " + describeState(proj.State).Label }></i>
+		}
+	</span>
+}
+
+templ pullTable(m meta, pulls []PullRequest) {
+	<div class="scroll">
+		<table class="tbl">
+			<thead>
+				<tr><th>Pull request</th><th>Status</th><th>Projects</th><th>Changes</th><th>Last activity</th></tr>
+			</thead>
+			<tbody>
+				for _, p := range pulls {
+					<tr>
+						<td>
+							<div class="title-cell">
+								<a class="rowlink" href={ templ.SafeURL(pullHref(m.Base, p.Repo, p.Num)) }>{ p.Repo.FullName } #{ itoa(p.Num) }</a>
+								<small>
+									{ orUnknown(p.Author) }
+									if p.HeadBranch != "" {
+										· <span class="mono">{ p.HeadBranch }</span>
+									}
+								</small>
+							</div>
+						</td>
+						<td>
+							@statePill(pullState(p))
+						</td>
+						<td>
+							@projectDots(p)
+						</td>
+						<td>
+							@ledger(p.Changes())
+						</td>
+						<td class="muted num">{ ago(m.Now, p.LastActivity) }</td>
+					</tr>
+				}
+				if len(pulls) == 0 {
+					<tr><td colspan="5" class="empty">No pull requests match. Atlantis lists a pull request after it plans one.</td></tr>
+				}
+			</tbody>
+		</table>
+	</div>
+}
+
+templ applyBanner(m meta, al ApplyLock) {
+	if !al.Enabled {
+		<div class="banner">
+			@pill(toneNeutral, "Global apply lock off")
+			<p class="grow muted">This server doesn't allow locking every apply at once.</p>
+		</div>
+	} else if al.Locked {
+		<div class="banner locked" role="status">
+			@icon("lock")
+			<div class="grow">
+				<p><b>Applies are locked for every repository.</b></p>
+				<p class="muted">Locked { ago(m.Now, al.Since) }. Plans still run.</p>
+			</div>
+			if m.CanLockApplies() {
+				<form method="post" action={ m.url("/applies/unlock") }>
+					<button class="btn" type="submit">Unlock applies</button>
+				</form>
+			}
+		</div>
+	} else {
+		<div class="banner">
+			@pill(toneOK, "Applies open")
+			<p class="grow muted">Anyone allowed to apply can run <span class="mono">atlantis apply</span>.</p>
+			if m.CanLockApplies() {
+				<details class="confirm">
+					<summary class="btn danger">Lock applies…</summary>
+					<form method="post" action={ m.url("/applies/lock") } class="inline-confirm">
+						<span>Every <span class="mono">atlantis apply</span> fails until someone unlocks applies.</span>
+						<button class="btn danger solid" type="submit">Lock applies</button>
+					</form>
+				</details>
+			}
+		</div>
+	}
+}
+
+// maintenanceScope describes what a window covers.
+func maintenanceScope(w MaintenanceWindow) string {
+	if w.RepoWide() {
+		return "Whole repository"
+	}
+	var parts []string
+	if w.Dir != "" {
+		parts = append(parts, "directory "+w.Dir)
+	}
+	if w.Workspace != "" {
+		parts = append(parts, "workspace "+w.Workspace)
+	}
+	if w.ProjectName != "" {
+		parts = append(parts, "project "+w.ProjectName)
+	}
+	s := strings.Join(parts, ", ")
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func maintenanceBlocks(w MaintenanceWindow) string {
+	if w.Plans {
+		return "Plans and applies"
+	}
+	return "Applies"
+}
+
+func maintenanceEnds(now time.Time, w MaintenanceWindow) string {
+	if w.Until.IsZero() {
+		return "When someone ends it"
+	}
+	return "In " + remaining(w.Until.Sub(now)) + " (" + w.Until.UTC().Format("Jan 2 15:04 MST") + ")"
+}
+
+// remaining formats the time left, rounded so a window set for 4 hours
+// reads "4h" rather than "3h" a minute later.
+func remaining(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "under a minute"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Round(time.Minute).Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Round(time.Hour).Hours()))
+	default:
+		return fmt.Sprintf("%dd", int((d+12*time.Hour)/(24*time.Hour)))
+	}
+}
+
+const maintenanceNote = "Maintenance windows are kept in memory on this replica. They only block commands this replica runs, and they end when it restarts."
+
+// maintenanceBanner lists the active maintenance windows, with a link to
+// manage them.
+templ maintenanceBanner(m meta, windows []MaintenanceWindow) {
+	if len(windows) > 0 {
+		<section class="banner maint" role="status" aria-labelledby="maint-b">
+			@icon("lock")
+			<div class="grow">
+				<p id="maint-b"><b>{ itoa(len(windows)) } maintenance { plural(len(windows), "window is", "windows are") } active.</b></p>
+				<ul class="maint-list">
+					for _, w := range windows {
+						<li>
+							<b>{ w.Repo.FullName }</b>
+							<span class="muted">· { maintenanceScope(w) } · { maintenanceBlocks(w) } frozen</span>
+							<br/><span>{ w.Reason }</span> <small class="muted">Set by { w.By } { ago(m.Now, w.Since) } · Ends: { maintenanceEnds(m.Now, w) }</small>
+						</li>
+					}
+				</ul>
+			</div>
+			<a class="btn sm" href={ m.url("/locks#maintenance") }>Manage</a>
+		</section>
+	}
+}
+
+// maintenancePanel lists maintenance windows and lets permitted users start
+// and end them.
+templ maintenancePanel(m meta, d locksData) {
+	<section class="panel" id="maintenance" aria-labelledby="maint-h">
+		<header>
+			<h2 id="maint-h">Maintenance windows</h2>
+			<span class="muted">Freeze applies, and optionally plans, in a repository or one project</span>
+		</header>
+		if m.CanMaintain() {
+			<details class="maint-new">
+				<summary class="btn sm">Start maintenance…</summary>
+				<form method="post" action={ m.url("/maintenance") } class="maint-form">
+					<input type="hidden" name="return" value={ string(m.url("/locks")) }/>
+					<label for="mw-repo">Repository</label>
+					<input id="mw-repo" name="repo" list="mw-repos" required maxlength="200" placeholder="acme/infra" autocomplete="off"/>
+					<datalist id="mw-repos">
+						for _, r := range d.KnownRepos {
+							<option value={ r }></option>
+						}
+					</datalist>
+					<label for="mw-dir">Directory <span class="muted">optional</span></label>
+					<input id="mw-dir" name="dir" maxlength="500" placeholder="network/prod" autocomplete="off"/>
+					<label for="mw-ws">Workspace <span class="muted">optional</span></label>
+					<input id="mw-ws" name="workspace" maxlength="200" placeholder="default" autocomplete="off"/>
+					<label for="mw-proj">Project <span class="muted">optional</span></label>
+					<input id="mw-proj" name="project" maxlength="200" autocomplete="off"/>
+					<label for="mw-reason">Reason</label>
+					<textarea id="mw-reason" name="reason" required maxlength="300" rows="2" placeholder="Upgrading the state bucket; see INC-4211"></textarea>
+					<label for="mw-until">Ends</label>
+					<select id="mw-until" name="duration">
+						for _, du := range maintenanceDurations {
+							<option value={ du.Key }>{ du.Label }</option>
+						}
+					</select>
+					<label class="check"><input type="checkbox" class="cb" name="plans"/> Freeze plans too</label>
+					<p class="muted hint">Leave directory, workspace and project empty to freeze the whole repository. Applies, imports and state rm, and plans if you check the box, are rejected with a pull request comment that gives your reason, your name and the end time.</p>
+					<button class="btn danger solid" type="submit">Start maintenance</button>
+				</form>
+			</details>
+		}
+		<div class="scroll">
+			<table class="tbl">
+				<thead><tr><th>Repository</th><th>Scope</th><th>Frozen</th><th>Reason</th><th>Set by</th><th>Ends</th><th><span class="sr-only">Actions</span></th></tr></thead>
+				<tbody>
+					for _, w := range d.Maintenance {
+						<tr>
+							<td class="mono">{ w.Repo.FullName }</td>
+							<td>{ maintenanceScope(w) }</td>
+							<td>{ maintenanceBlocks(w) }</td>
+							<td class="reason">{ w.Reason }</td>
+							<td>{ w.By } <small class="muted">{ ago(m.Now, w.Since) }</small></td>
+							<td>{ maintenanceEnds(m.Now, w) }</td>
+							<td class="act">
+								if m.CanMaintain() {
+									<details class="confirm">
+										<summary class="btn sm">End…</summary>
+										<form method="post" action={ m.url("/maintenance/" + w.ID + "/end") } class="inline-confirm">
+											<input type="hidden" name="return" value={ string(m.url("/locks")) }/>
+											<span>Commands in { w.Repo.FullName } run again as soon as the window ends.</span>
+											<button class="btn sm solid" type="submit">End maintenance</button>
+										</form>
+									</details>
+								}
+							</td>
+						</tr>
+					}
+					if len(d.Maintenance) == 0 {
+						<tr><td colspan="7" class="empty">No maintenance windows. Start one to stop applies during an incident or an upgrade.</td></tr>
+					}
+				</tbody>
+			</table>
+		</div>
+		if !m.Caps.SharedMaintenance {
+			@capabilityNote(maintenanceNote)
+		}
+	</section>
+}
+
+templ capabilityNote(text string) {
+	<p class="capnote">{ text }</p>
+}
+
+// ---------- pages ----------
+
+type overviewData struct {
+	Pulls     []PullRequest
+	Locks     []Lock
+	Running   []Job
+	ApplyLock ApplyLock
+	Attention []attentionItem
+	// Maintenance is the active maintenance windows.
+	Maintenance []MaintenanceWindow
+	// Drift counts drift results; nil when drift detection is off.
+	Drift *driftCounts
+}
+
+templ overviewPage(m meta, d overviewData) {
+	@layout(m) {
+		<div class="head">
+			<div>
+				<h1>Overview</h1>
+				<p>{ itoa(len(d.Pulls)) } pull requests, { itoa(len(d.Locks)) } locks and { itoa(len(d.Running)) } running jobs.</p>
+			</div>
+		</div>
+		@applyBanner(m, d.ApplyLock)
+		@maintenanceBanner(m, d.Maintenance)
+		@replicaStrip(m)
+		if d.Drift != nil {
+			@driftSummary(m, *d.Drift, true)
+		}
+		<div class="cols">
+			<section class="panel" aria-labelledby="att-h" id="attention" hx-get={ string(m.url("")) } hx-trigger="every 15s" hx-select="#attention" hx-target="this" hx-swap="outerHTML">
+				<header><h2 id="att-h">Needs attention</h2><span class="muted">{ itoa(len(d.Attention)) } items</span></header>
+				if len(d.Attention) == 0 {
+					<p class="empty">Nothing needs attention. Failed plans, policy failures and abandoned locks show up here.</p>
+				} else {
+					<ul class="att">
+						for _, a := range d.Attention {
+							<li>
+								<span class={ "sev", string(a.Tone) }></span>
+								<div><p>{ a.Title }</p><small>{ a.Detail }</small></div>
+								<a class="btn sm" href={ templ.SafeURL(a.Href) }>{ a.Action }</a>
+							</li>
+						}
+					</ul>
+				}
+			</section>
+			<section class="panel" aria-labelledby="run-h" id="running" hx-get={ string(m.url("")) } hx-trigger="every 5s" hx-select="#running" hx-target="this" hx-swap="outerHTML">
+				<header><h2 id="run-h">Running now</h2><span class="muted">On this replica</span></header>
+				if len(d.Running) == 0 {
+					<p class="empty">No jobs are running on this replica.</p>
+				} else {
+					for _, j := range d.Running {
+						<div class="jobrow">
+							<a class="job" href={ templ.SafeURL(jobHref(m.Base, j.ID)) }>
+								<div><b>{ j.Repo.FullName } #{ itoa(j.PullNum) }</b> <span class="mono muted">{ j.Dir }</span><br/><small class="muted">{ j.Step } · { itoa(j.Lines) } lines · last output { ago(m.Now, j.LastOutput) }</small></div>
+								if j.Stop != nil {
+									@pill(toneWarn, "Stopping")
+								} else {
+									@pill(toneRun, j.Step)
+								}
+							</a>
+							if m.CanStop(j) {
+								@stopControl(m, j, string(m.url("")))
+							}
+						</div>
+					}
+				}
+				if !m.Caps.ClusterJobs {
+					@capabilityNote("Jobs on other replicas aren't listed and can only be stopped there. Durable storage (ADR 0005) adds a cluster-wide view.")
+				}
+			</section>
+		</div>
+		<section class="panel" aria-labelledby="pr-h">
+			<header><h2 id="pr-h">Pull requests</h2><span class="muted">Most recent activity first</span><span class="right"><a class="btn sm" href={ m.url("/pulls") }>All pull requests</a></span></header>
+			@pullTable(m, firstN(d.Pulls, 8))
+		</section>
+	}
+}
+
+templ replicaStrip(m meta) {
+	<section class="panel" aria-labelledby="rep-h">
+		<header><h2 id="rep-h">This replica</h2><span class="muted">The Atlantis process that served this page</span><span class="right"><a class="btn sm" href={ m.url("/replica") }>Details</a></span></header>
+		<div class="strip">
+			<div class="stat">
+				<span class="muted">State</span>
+				if m.Instance.ShuttingDown {
+					@pill(toneWarn, "Draining")
+				} else {
+					@pill(toneOK, "Serving")
+				}
+			</div>
+			<div class="stat"><span class="muted">Operations in progress</span><b class="num">{ itoa(m.Instance.InProgressOps) }</b></div>
+			<div class="stat">
+				<span class="muted">Lock database</span>
+				if m.Instance.DatabaseOK {
+					@pill(toneOK, m.Instance.LockingBackend)
+				} else {
+					@pill(toneBad, m.Instance.LockingBackend+" unreachable")
+				}
+			</div>
+			<div class="stat"><span class="muted">Version</span><b class="mono">{ m.Instance.Version }</b></div>
+		</div>
+	</section>
+}
+
+type pullsData struct {
+	Pulls  []PullRequest
+	Filter string
+	Total  int
+}
+
+templ pullsPage(m meta, d pullsData) {
+	@layout(m) {
+		<div class="head">
+			<div>
+				<h1>Pull requests</h1>
+				<p>Every open pull request Atlantis has planned.</p>
+			</div>
+			<div class="actions">
+				<nav class="filters" aria-label="Filter by status">
+					for _, f := range pullFilters {
+						<a
+							class="chip"
+							href={ m.url("/pulls" + filterQuery(f.Key)) }
+							if d.Filter == f.Key {
+								aria-current="true"
+							}
+						>{ f.Label }</a>
+					}
+				</nav>
+			</div>
+		</div>
+		<section class="panel" id="pull-list" hx-get={ string(m.url("/pulls" + filterQuery(d.Filter))) } hx-trigger="every 10s" hx-select="#pull-list" hx-target="this" hx-swap="outerHTML">
+			<header><h2>{ itoa(len(d.Pulls)) } of { itoa(d.Total) } pull requests</h2></header>
+			@pullTable(m, d.Pulls)
+		</section>
+	}
+}
+
+type pullData struct {
+	Pull PullRequest
+	// Locks is every lock the pull request holds.
+	Locks []Lock
+	// Maintenance is the active windows in the pull request's repository.
+	Maintenance []MaintenanceWindow
+	// Approval says whether the person can approve failing policies.
+	Approval approvalView
+}
+
+templ pullPage(m meta, d pullData) {
+	{{ p := d.Pull }}
+	@layout(m) {
+		<div class="prhead">
+			<h1>{ p.Repo.FullName } #{ itoa(p.Num) }</h1>
+			<div class="prmeta">
+				@statePill(pullState(p))
+				<span>By { orUnknown(p.Author) }</span>
+				if p.HeadBranch != "" {
+					<span class="mono">{ p.HeadBranch } → { p.BaseBranch }</span>
+				}
+				if p.HeadCommit != "" {
+					<span class="mono">{ shortSHA(p.HeadCommit) }</span>
+				}
+				@ledger(p.Changes())
+				if p.URL != "" {
+					<a href={ templ.SafeURL(p.URL) } rel="noopener noreferrer" target="_blank">Open pull request</a>
+				}
+				if len(d.Locks) > 0 && m.CanUnlock(p.Repo) {
+					<span class="grow-right">
+						@unlockAllControl(m, p, d.Locks)
+					</span>
+				}
+			</div>
+		</div>
+		@maintenanceBanner(m, d.Maintenance)
+		@pullPolicies(m, p, d.Approval)
+		<section class="panel" id="projects" hx-get={ string(templ.SafeURL(pullHref(m.Base, p.Repo, p.Num))) } hx-trigger="every 5s" hx-select="#projects" hx-target="this" hx-swap="outerHTML">
+			<header><h2>Projects</h2><span class="muted">{ itoa(len(p.Projects)) }</span></header>
+			<div class="scroll">
+				<table class="tbl">
+					<thead><tr><th>Project</th><th>Status</th><th>Changes</th><th>Lock</th><th></th></tr></thead>
+					<tbody>
+						for _, proj := range p.Projects {
+							<tr>
+								<td>
+									<div class="title-cell">
+										<span class="mono">{ proj.Dir }</span>
+										<small>
+											workspace { proj.Workspace }
+											if proj.Name != "" {
+												· { proj.Name }
+											}
+										</small>
+									</div>
+								</td>
+								<td>
+									@statePill(proj.State)
+									if len(proj.Policies) > 0 {
+										<br/><small class="policy-note">@policySummaryText(proj)</small>
+									}
+								</td>
+								<td>
+									@ledger(proj.Changes)
+								</td>
+								<td>
+									if proj.LockID != "" && m.CanUnlock(p.Repo) {
+										@unlockControl(m, proj.LockID, string(templ.SafeURL(pullHref(m.Base, p.Repo, p.Num))))
+									} else if proj.LockID != "" {
+										<span class="muted">Locked</span>
+									} else {
+										<span class="muted">Not locked</span>
+									}
+								</td>
+								<td class="right-cell">
+									<span class="rowbtns">
+										<a class="btn sm" href={ templ.SafeURL(planHref(m.Base, p.Repo, p.Num, proj.Ref())) } aria-label={ "Plan for " + projectLabel(proj) }>Plan</a>
+										if len(proj.Policies) > 0 {
+											<a class="btn sm" href={ templ.SafeURL(policiesHref(m.Base, p.Repo, p.Num, proj.Ref())) } aria-label={ "Policies for " + projectLabel(proj) }>Policies</a>
+										}
+										if proj.LatestJobID != "" {
+											<a class="btn sm" href={ templ.SafeURL(jobHref(m.Base, proj.LatestJobID)) }>View log</a>
+										}
+									</span>
+								</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			</div>
+			if !m.Caps.RunHistory {
+				@capabilityNote("Logs are kept in memory on the replica that ran the job, until the pull request closes or the replica restarts.")
+			}
+		</section>
+	}
+}
+
+type planData struct {
+	Pull    PullRequest
+	Project Project
+	Plan    ProjectPlan
+	Groups  []planGroup
+}
+
+templ planPage(m meta, d planData) {
+	@layout(m) {
+		<div class="prhead">
+			<h1 class="mono">{ projectLabel(d.Project) }</h1>
+			<div class="prmeta">
+				@statePill(d.Project.State)
+				<a href={ templ.SafeURL(pullHref(m.Base, d.Pull.Repo, d.Pull.Num)) }>{ d.Pull.Repo.FullName } #{ itoa(d.Pull.Num) }</a>
+				<span class="mono">{ d.Project.Dir }</span>
+				<span>workspace { d.Project.Workspace }</span>
+				if d.Plan.Status == PlanReady {
+					@ledger(d.Plan.Plan.Changes)
+					<span>Planned { ago(m.Now, d.Plan.GeneratedAt) }</span>
+					if d.Plan.Plan.TerraformVersion != "" {
+						<span>Terraform { d.Plan.Plan.TerraformVersion }</span>
+					}
+				}
+				if d.Project.LatestJobID != "" {
+					<a href={ templ.SafeURL(jobHref(m.Base, d.Project.LatestJobID)) }>View log</a>
+				}
+			</div>
+		</div>
+		if d.Plan.Status != PlanReady {
+			{{ title, body := planMessage(d.Plan, d.Project.State) }}
+			<section class="panel" id="plan-unavailable">
+				<header><h2>{ title }</h2></header>
+				<p class="empty">{ body }</p>
+				if d.Plan.Status == PlanNoJSON {
+					<pre class="snippet mono">{ "workflows:\n  default:\n    plan:\n      steps: [init, plan, show]" }</pre>
+				}
+				@planCapNote(m)
+			</section>
+		} else {
+			@planSummary(d.Plan.Plan.Changes)
+			<section class="panel" id="plan" aria-labelledby="plan-h">
+				<header>
+					<h2 id="plan-h">Resource changes</h2>
+					<span class="muted">{ itoa(d.Plan.Plan.TotalResources) }</span>
+					if d.Plan.Plan.TotalResources > 0 {
+						<span class="right">
+							<nav class="filters" aria-label="Filter resources by action" data-plan-filters hidden>
+								for _, f := range planFilters(d.Groups) {
+									<button
+										type="button"
+										class="chip"
+										data-plan-filter={ f.Key }
+										if f.Key == "all" {
+											aria-pressed="true"
+										} else {
+											aria-pressed="false"
+										}
+									>{ f.Label } <span class="num">{ itoa(f.Count) }</span></button>
+								}
+							</nav>
+							<button type="button" class="btn sm" data-plan-expand hidden>Expand all</button>
+						</span>
+					}
+				</header>
+				if d.Plan.Plan.TotalResources == 0 {
+					<p class="empty">This plan changes no resources.</p>
+				}
+				for _, g := range d.Groups {
+					<section class="plan-group" data-plan-group={ g.Filter } aria-label={ g.Label }>
+						<h3><span class={ "sym", g.Class } aria-hidden="true">{ g.Symbol }</span> { g.Label } <span class="muted num">{ itoa(len(g.Resources)) }</span></h3>
+						for _, r := range g.Resources {
+							@planResource(g, r, d.Plan.Plan.TotalResources <= 8)
+						}
+					</section>
+				}
+				if d.Plan.Plan.TotalResources > len(d.Plan.Plan.Resources) {
+					<p class="capnote">Showing the first { itoa(len(d.Plan.Plan.Resources)) } of { itoa(d.Plan.Plan.TotalResources) } resource changes. The counts above cover the whole plan; read the rest in the job log.</p>
+				}
+				if d.Plan.Plan.AttributesOmitted {
+					<p class="capnote">Some attribute details were left out to keep this page small.</p>
+				}
+				<p class="capnote">Values Terraform marks as sensitive are hidden. Other values appear as they do in the plan output.</p>
+				@planCapNote(m)
+			</section>
+		}
+	}
+}
+
+templ planCapNote(m meta) {
+	if !m.Caps.SharedPlans {
+		@capabilityNote("Plan details are read from the working directory of the replica that ran the plan. Other replicas can't show them, and they're gone once the plan is applied or the pull request closes.")
+	}
+}
+
+templ planSummary(c Changes) {
+	<div class="panel plan-sum" aria-label="Plan summary">
+		<div class="stat"><span class="muted">To add</span><b class="a">+{ itoa(c.Add) }</b></div>
+		<div class="stat"><span class="muted">To change</span><b class="c">~{ itoa(c.Change) }</b></div>
+		<div class="stat"><span class="muted">To destroy</span><b class="d">-{ itoa(c.Destroy) }</b></div>
+		if c.Import > 0 {
+			<div class="stat"><span class="muted">To import</span><b>{ itoa(c.Import) }</b></div>
+		}
+		if c.Forget > 0 {
+			<div class="stat"><span class="muted">To remove from state</span><b>{ itoa(c.Forget) }</b></div>
+		}
+	</div>
+}
+
+templ planResource(g planGroup, r ResourceChange, open bool) {
+	<details class="res" open?={ open }>
+		<summary>
+			<span class={ "sym", g.Class } aria-hidden="true">{ g.Symbol }</span>
+			<span class="addr mono">{ r.Address }</span>
+			<span class="tags">
+				if r.Importing {
+					<span class="pill run">Import { r.ImportID }</span>
+				}
+				if r.PreviousAddress != "" {
+					<span class="pill">Moved from { r.PreviousAddress }</span>
+				}
+				if r.Deposed != "" {
+					<span class="pill warn">Deposed object { r.Deposed }</span>
+				}
+			</span>
+		</summary>
+		<div class="res-body">
+			<p class="muted res-meta">
+				{ actionSentence(r) }
+				if r.Provider != "" {
+					<span class="mono">{ r.Provider }</span>
+				}
+			</p>
+			if len(r.Attributes) == 0 && r.Omitted == 0 {
+				<p class="muted res-meta">No attribute changes.</p>
+			}
+			if len(r.Attributes) > 0 {
+				<ul class="attrs">
+					for _, a := range r.Attributes {
+						<li>
+							<div class="path mono">
+								{ a.Path }
+								if a.ForcesReplacement {
+									<span class="pill warn">Forces replacement</span>
+								}
+							</div>
+							<div class="vals mono">
+								if !a.BeforeAbsent {
+									<span class="old">
+										@planValue(a.Before, a.BeforeSensitive, false)
+									</span>
+								}
+								if !a.BeforeAbsent && !a.AfterAbsent {
+									<span class="arrow" aria-label="becomes">→</span>
+								}
+								if !a.AfterAbsent {
+									<span class="new">
+										@planValue(a.After, a.AfterSensitive, a.AfterUnknown)
+									</span>
+								} else if g.Action != PlanDelete && g.Action != PlanForget {
+									<span class="arrow" aria-label="becomes">→</span>
+									<span class="new"><span class="muted">null</span></span>
+								}
+							</div>
+						</li>
+					}
+				</ul>
+			}
+			if r.Omitted > 0 {
+				<p class="muted res-meta">{ itoa(r.Omitted) } more changed { plural(r.Omitted, "attribute", "attributes") } not shown.</p>
+			}
+			if r.Unchanged > 0 {
+				<p class="muted res-meta">{ itoa(r.Unchanged) } unchanged { plural(r.Unchanged, "attribute", "attributes") } hidden.</p>
+			}
+		</div>
+	</details>
+}
+
+templ planValue(v string, sensitive, unknown bool) {
+	if unknown {
+		<em class="unk">(known after apply)</em>
+	} else if sensitive {
+		<span class="sens">(sensitive value)</span>
+	} else {
+		{ v }
+	}
+}
+
+templ unlockControl(m meta, id string, returnTo string) {
+	<details class="confirm">
+		<summary class="btn sm danger">Unlock…</summary>
+		<form method="post" action={ m.url("/locks/discard") } class="inline-confirm">
+			<input type="hidden" name="id" value={ id }/>
+			<input type="hidden" name="return" value={ returnTo }/>
+			<span>Discards the saved plan and comments on the pull request.</span>
+			<button class="btn sm danger solid" type="submit">Discard plan and unlock</button>
+		</form>
+	</details>
+}
+
+// unlockAllControl unlocks every lock a pull request holds, after listing
+// them.
+templ unlockAllControl(m meta, p PullRequest, locks []Lock) {
+	<details class="confirm" id="unlock-all">
+		<summary class="btn sm danger">Unlock all…</summary>
+		<form method="post" action={ m.url("/locks/discard") } class="inline-confirm">
+			<input type="hidden" name="pull" value={ pullKey(p.Repo, p.Num) }/>
+			<input type="hidden" name="return" value={ pullHref(m.Base, p.Repo, p.Num) }/>
+			<span>Discards the saved plans and releases { itoa(len(locks)) } { plural(len(locks), "lock", "locks") }. Atlantis comments on the pull request for each one:</span>
+			<ul class="lock-names">
+				for _, l := range locks {
+					<li><span class="mono">{ lockLabel(l) }</span> <span class="muted">workspace { l.Workspace }</span></li>
+				}
+			</ul>
+			<button class="btn sm danger solid" type="submit">Release { itoa(len(locks)) } { plural(len(locks), "lock", "locks") }</button>
+		</form>
+	</details>
+}
+
+templ stopControl(m meta, j Job, returnTo string) {
+	<details class="confirm">
+		<summary class="btn sm danger">Stop…</summary>
+		<form method="post" action={ templ.SafeURL(jobHref(m.Base, j.ID) + "/stop") } class="inline-confirm">
+			<input type="hidden" name="return" value={ returnTo }/>
+			<span>Sends Terraform an interrupt, like Ctrl-C. It finishes the operations in progress, saves state, and releases its lock. A stopped plan can't be applied; a stopped apply is reported as failed.</span>
+			<button class="btn sm danger solid" type="submit">Stop job</button>
+		</form>
+	</details>
+}
+
+templ jobStatus(j Job) {
+	if j.Stop != nil && j.Done {
+		@pill(toneBad, "Stopped")
+	} else if j.Stop != nil {
+		@pill(toneWarn, "Stopping")
+	} else if j.Done {
+		@pill(toneNeutral, "Finished")
+	} else if j.Stalled {
+		@pill(toneWarn, "No output for over an hour")
+	} else {
+		@pill(toneRun, "Running")
+	}
+}
+
+type locksData struct {
+	Locks       []Lock
+	Groups      []lockGroup
+	ApplyLock   ApplyLock
+	Maintenance []MaintenanceWindow
+	// KnownRepos suggests repositories in the maintenance form.
+	KnownRepos []string
+}
+
+templ locksPage(m meta, d locksData) {
+	@layout(m) {
+		<div class="head">
+			<div>
+				<h1>Locks</h1>
+				<p>A project lock stops other pull requests from planning the same directory and workspace.</p>
+			</div>
+		</div>
+		@applyBanner(m, d.ApplyLock)
+		@maintenancePanel(m, d)
+		<form method="post" action={ m.url("/locks/discard") } class="panel" id="lock-list">
+			<input type="hidden" name="return" value={ string(m.url("/locks")) }/>
+			<header>
+				<h2>{ itoa(len(d.Locks)) } project locks</h2>
+				<span class="muted">{ itoa(countStale(m.Now, d.Locks)) } look abandoned</span>
+				if m.CanUnlockAny(d.Locks) {
+					<span class="right">
+						<details class="confirm">
+							<summary class="btn sm danger">Unlock selected…</summary>
+							<div class="inline-confirm">
+								<span>Discards the saved plans for the selected projects and comments on their pull requests.</span>
+								<button class="btn sm danger solid" type="submit">Discard plans and unlock</button>
+							</div>
+						</details>
+					</span>
+				}
+			</header>
+			<div class="scroll">
+				<table class="tbl">
+					<thead><tr><th class="pick"><span class="sr-only">Select</span></th><th>Project</th><th>Held by</th><th>Pull request</th><th>Held for</th></tr></thead>
+					<tbody>
+						for _, g := range d.Groups {
+							<tr class="lockgroup">
+								<td colspan="5">
+									<div class="groupbar">
+										<span><b>{ g.Repo.FullName } #{ itoa(g.PullNum) }</b> <span class="muted">{ itoa(len(g.Locks)) } { plural(len(g.Locks), "lock", "locks") }</span></span>
+										if len(g.Locks) > 1 && m.CanUnlock(g.Repo) {
+											<details class="confirm">
+												<summary class="btn sm danger">Release all…</summary>
+												<div class="inline-confirm">
+													<span>Discards the saved plans of every project { g.Repo.FullName } #{ itoa(g.PullNum) } has locked, and comments on the pull request for each:</span>
+													<ul class="lock-names">
+														for _, l := range g.Locks {
+															<li><span class="mono">{ lockLabel(l) }</span> <span class="muted">workspace { l.Workspace }</span></li>
+														}
+													</ul>
+													<button class="btn sm danger solid" type="submit" name="pull" value={ pullKey(g.Repo, g.PullNum) }>Release { itoa(len(g.Locks)) } locks</button>
+												</div>
+											</details>
+										}
+									</div>
+								</td>
+							</tr>
+							for _, l := range g.Locks {
+								@lockRow(m, l)
+							}
+						}
+						if len(d.Locks) == 0 {
+							<tr><td colspan="5" class="empty">No projects are locked. A lock appears when a pull request is planned.</td></tr>
+						}
+					</tbody>
+				</table>
+			</div>
+		</form>
+		@capabilityNote("Locks don't expire. A lock is flagged when its pull request is no longer tracked or it has been held for over 7 days.")
+	}
+}
+
+templ lockRow(m meta, l Lock) {
+	<tr>
+		<td class="pick">
+			if m.CanUnlock(l.Repo) {
+				<input type="checkbox" class="cb" name="id" value={ l.ID } id={ "sel-" + l.ID } aria-label={ "Select " + l.Dir }/>
+			}
+		</td>
+		<td>
+			<div class="title-cell">
+				<label class="mono" for={ "sel-" + l.ID }>{ lockLabel(l) }</label>
+				<small>{ l.Repo.FullName } · workspace { l.Workspace }</small>
+			</div>
+		</td>
+		<td>{ orUnknown(l.User) }</td>
+		<td>
+			if l.PullTracked {
+				<a href={ templ.SafeURL(pullHref(m.Base, l.Repo, l.PullNum)) }>#{ itoa(l.PullNum) }</a>
+			} else {
+				if l.PullURL != "" {
+					<a href={ templ.SafeURL(l.PullURL) } rel="noopener noreferrer" target="_blank">#{ itoa(l.PullNum) }</a>
+				} else {
+					<span>#{ itoa(l.PullNum) }</span>
+				}
+				@pill(toneBad, "Not tracked")
+			}
+		</td>
+		<td class="num">
+			{ held(m.Now, l.Since) }
+			if lockStale(m.Now, l) {
+				@pill(toneWarn, "Stale")
+			}
+		</td>
+	</tr>
+}
+
+type jobsData struct {
+	Jobs []Job
+}
+
+templ jobsPage(m meta, d jobsData) {
+	@layout(m) {
+		<div class="head">
+			<div>
+				<h1>Jobs</h1>
+				<p>Plans, applies and policy checks this replica has output for.</p>
+			</div>
+		</div>
+		<section class="panel" id="job-list" hx-get={ string(m.url("/jobs")) } hx-trigger="every 5s" hx-select="#job-list" hx-target="this" hx-swap="outerHTML">
+			<header><h2>{ itoa(len(d.Jobs)) } jobs</h2></header>
+			<div class="scroll">
+				<table class="tbl">
+					<thead><tr><th>Project</th><th>Step</th><th>Status</th><th>Output</th><th>Last output</th><th><span class="sr-only">Actions</span></th></tr></thead>
+					<tbody>
+						for _, j := range d.Jobs {
+							<tr>
+								<td>
+									<div class="title-cell">
+										<a class="rowlink mono" href={ templ.SafeURL(jobHref(m.Base, j.ID)) }>{ jobLabel(j) }</a>
+										<small>{ j.Repo.FullName } #{ itoa(j.PullNum) }</small>
+									</div>
+								</td>
+								<td>{ j.Step }</td>
+								<td>
+									@jobStatus(j)
+									if j.Stop != nil {
+										<small class="muted stopby">by { j.Stop.By }</small>
+									}
+								</td>
+								<td class="num">{ itoa(j.Lines) } lines</td>
+								<td class="muted num">{ ago(m.Now, j.LastOutput) }</td>
+								<td class="act">
+									if m.CanStop(j) {
+										@stopControl(m, j, string(m.url("/jobs")))
+									}
+								</td>
+							</tr>
+						}
+						if len(d.Jobs) == 0 {
+							<tr><td colspan="6" class="empty">No job output on this replica yet. Jobs appear when a plan or apply starts.</td></tr>
+						}
+					</tbody>
+				</table>
+			</div>
+			if !m.Caps.ClusterJobs {
+				@capabilityNote("Only jobs from this replica are listed, and they're cleared on restart. Only the replica running a job can stop it.")
+			}
+		</section>
+	}
+}
+
+templ jobPage(m meta, j Job) {
+	@layout(m) {
+		<div class="prhead">
+			<h1 class="mono">{ jobLabel(j) }</h1>
+			<div class="prmeta">
+				@jobStatus(j)
+				<span>{ j.Step }</span>
+				<a href={ templ.SafeURL(pullHref(m.Base, j.Repo, j.PullNum)) }>{ j.Repo.FullName } #{ itoa(j.PullNum) }</a>
+				<span>workspace { j.Workspace }</span>
+				if m.CanStop(j) {
+					<span class="grow-right">
+						@stopControl(m, j, jobHref(m.Base, j.ID))
+					</span>
+				}
+			</div>
+		</div>
+		if j.Stop != nil {
+			<section class={ "panel", "stopnote", templ.KV("killed", j.Stop.Killed) } id="stop-note">
+				<p>
+					<b>Stopped by { j.Stop.By }</b> <span class="muted">{ ago(m.Now, j.Stop.At) }.</span>
+					if j.Stop.Killed {
+						Terraform ignored the interrupt, so Atlantis killed it. It may still hold the state lock: check the backend and run terraform force-unlock if needed.
+					} else if j.Done {
+						Atlantis interrupted the job. A stopped plan was discarded and can't be applied; a stopped apply is reported as failed on the pull request.
+					} else {
+						Terraform got an interrupt and is finishing the operations in progress. It saves state and releases its lock before it exits.
+					}
+				</p>
+			</section>
+		} else if j.Running() && !m.Caps.ClusterJobs {
+			@capabilityNote("This job runs on this replica, and only this replica can stop it.")
+		}
+		<section class="panel">
+			<log-view data-src={ jobHref(m.Base, j.ID) + "/events" }>
+				<div class="termbar">
+					<span class="pill run" data-log-status><span class="dot"></span>Connecting</span>
+					<label class="muted" for="logq">Find in log</label>
+					<input id="logq" type="search" data-log-find placeholder="security_group"/>
+					<label class="follow"><input type="checkbox" class="cb" data-log-follow checked/> Follow output</label>
+					<span class="muted grow-right" data-log-count></span>
+				</div>
+				<div class="term" role="log" aria-live="off" tabindex="0" data-log-lines></div>
+				<noscript><p class="empty">The log viewer needs JavaScript.</p></noscript>
+			</log-view>
+		</section>
+	}
+}
+
+templ replicaPage(m meta, al ApplyLock) {
+	@layout(m) {
+		<div class="head">
+			<div>
+				<h1>This replica</h1>
+				<p>Health of the Atlantis process that served this page.</p>
+			</div>
+		</div>
+		@replicaStrip(m)
+		<div class="cols">
+			<section class="panel">
+				<header><h2>Details</h2></header>
+				<dl class="kv">
+					<dt>Version</dt><dd class="mono">{ m.Instance.Version }</dd>
+					<dt>Started</dt><dd>{ ago(m.Now, m.Instance.StartedAt) }</dd>
+					<dt>Lock database</dt>
+					<dd>
+						{ m.Instance.LockingBackend }
+						if !m.Instance.DatabaseOK {
+							· <span class="bad-text">{ m.Instance.DatabaseError }</span>
+						}
+					</dd>
+					<dt>Global apply lock</dt>
+					<dd>
+						if !al.Enabled {
+							Off on this server
+						} else if al.Locked {
+							Locked { ago(m.Now, al.Since) }
+						} else {
+							Open
+						}
+					</dd>
+					<dt>Experiments</dt>
+					<dd class="mono">{ joinOr(m.Instance.Experiments, "none") }</dd>
+				</dl>
+			</section>
+			<section class="panel">
+				<header><h2>What this page can show</h2></header>
+				<dl class="kv">
+					<dt>Run history</dt><dd>{ capText(m.Caps.RunHistory, "Kept across restarts", "Only in memory, until restart") }</dd>
+					<dt>Other replicas</dt><dd>{ capText(m.Caps.ClusterJobs, "Visible", "Not visible yet") }</dd>
+					<dt>Audit log</dt><dd>{ capText(m.Caps.AuditLog, "Stored", "Server logs only") }</dd>
+				</dl>
+				@capabilityNote("Locks and pull status come from the shared lock database, so every replica shows the same values. Durable storage (ADR 0005) adds history, cluster-wide jobs and the audit log.")
+			</section>
+		</div>
+	}
+}
+
+templ errorPage(m meta, title, message string) {
+	@layout(m) {
+		<div class="head"><div><h1>{ title }</h1><p>{ message }</p></div></div>
+		<p><a class="btn" href={ m.url("") }>Go to the overview</a></p>
+	}
+}
+
+type signInData struct {
+	Base      string
+	Providers []webauth.ProviderInfo
+	Return    string
+	Error     string
+	Notice    string
+}
+
+func (d signInData) startURL(id string) templ.SafeURL {
+	u := d.Base + "/ui/login/" + id
+	if d.Return != "" {
+		u += "?return=" + urlQueryEscape(d.Return)
+	}
+	return templ.SafeURL(u)
+}
+
+// signInPage stands alone so visitors who are not signed in see nothing
+// about the server.
+templ signInPage(d signInData) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<title>Sign in · Atlantis</title>
+			<link rel="icon" type="image/png" href={ d.Base + "/ui/static/favicon.png?v=" + assetVersion }/>
+			<link rel="stylesheet" href={ d.Base + "/ui/static/app.css?v=" + assetVersion }/>
+			<script src={ d.Base + "/ui/static/app.js?v=" + assetVersion } type="module"></script>
+		</head>
+		<body class="signin-body">
+			<main class="signin">
+				<div class="signcard">
+					<div class="brand">
+						<img class="brandmark" src={ d.Base + "/ui/static/atlantis-icon.png?v=" + assetVersion } width="28" height="28" alt=""/>
+						Atlantis
+					</div>
+					<h1>Sign in to Atlantis</h1>
+					<p class="muted">Use your work account. What you can do depends on your groups.</p>
+					if d.Notice != "" {
+						<div class="notice" role="status">{ d.Notice }</div>
+					}
+					if d.Error != "" {
+						<div class="notice bad" role="alert">{ d.Error }</div>
+					}
+					for _, p := range d.Providers {
+						<a class="opt" href={ d.startURL(p.ID) }>
+							<span class="mark" aria-hidden="true">{ providerMark(p.ID) }</span>
+							<span>Continue with { p.Name }</span>
+						</a>
+					}
+					<p class="foot muted">Signing in once works on every Atlantis replica.</p>
+				</div>
+			</main>
+		</body>
+	</html>
+}
+
+type accessData struct {
+	Summary webauth.Summary
+	SignIn  bool
+	Role    webauth.Role
+	Repos   []repoAccess
+}
+
+type repoAccess struct {
+	ID         string
+	Role       webauth.Role
+	NeedUnlock webauth.Role
+	CanUnlock  bool
+	NeedStop   webauth.Role
+	CanStop    bool
+	NeedApprove webauth.Role
+	CanApprove  bool
+}
+
+func roleLabel(r webauth.Role) string {
+	if r == webauth.RoleNone {
+		return "No access"
+	}
+	s := r.String()
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+templ roleText(r webauth.Role) {
+	<span class={ "role", r.String() }>{ roleLabel(r) }</span>
+}
+
+templ accessPage(m meta, d accessData) {
+	@layout(m) {
+		<div class="head">
+			<div>
+				<h1>Access</h1>
+				<p>Who can do what in Atlantis. Set in the server-side repo config and server flags; shown here read-only.</p>
+			</div>
+		</div>
+		<section class="panel">
+			<header><h2>You</h2></header>
+			<dl class="kv">
+				<dt>Signed in as</dt><dd>{ orUnknown(m.Principal.DisplayName()) }</dd>
+				<dt>How</dt><dd>{ signedInWith(m.Principal) }</dd>
+				<dt>Role</dt>
+				<dd>
+					@roleText(d.Role)
+					if len(d.Repos) > 0 {
+						<span class="muted"> · per-repo roles below</span>
+					}
+				</dd>
+			</dl>
+			if !d.SignIn {
+				@capabilityNote("Web sign-in is off, so everyone who reaches the UI has full access. Turn on sign-in to apply these rules.")
+			}
+		</section>
+		<div class="cols">
+			<section class="panel">
+				<header><h2>What each action needs</h2></header>
+				<div class="scroll">
+					<table class="tbl">
+						<thead><tr><th>Action</th><th>Needs</th></tr></thead>
+						<tbody>
+							for _, req := range d.Summary.Requirements {
+								<tr><td>{ req.Action.Describe() }</td><td>@roleText(req.Role)</td></tr>
+							}
+						</tbody>
+					</table>
+				</div>
+				@capabilityNote("Approving policies also needs you to be a policy owner in the server-side repo config, and GitHub sign-in so Atlantis knows your GitHub login.")
+				if d.Summary.EnforcePR {
+					@capabilityNote("The same unlock rule applies to atlantis unlock comments on pull requests, matched against the commenter's GitHub user and teams.")
+				} else {
+					@capabilityNote("atlantis unlock comments on pull requests are not checked against these rules. Set access.enforce_in_pr_comments to check them.")
+				}
+			</section>
+			<section class="panel">
+				<header><h2>Who holds each role</h2></header>
+				if len(d.Summary.Roles) == 0 {
+					<p class="empty">No role rules are set.</p>
+				} else {
+					<dl class="kv">
+						for _, rs := range d.Summary.Roles {
+							<dt>@roleText(rs.Role)</dt>
+							<dd>{ strings.Join(rs.Rules, ", ") }</dd>
+						}
+						<dt>Everyone else</dt><dd>@roleText(d.Summary.Default)</dd>
+					</dl>
+				}
+			</section>
+		</div>
+		if len(d.Summary.Repos) > 0 {
+			<section class="panel">
+				<header><h2>Repository rules</h2><span class="muted">Later entries win, as elsewhere in the repo config</span></header>
+				<div class="scroll">
+					<table class="tbl">
+						<thead><tr><th>Repositories</th><th>Extra roles</th><th>Unlocking needs</th><th>Stopping jobs needs</th><th>Approving policies needs</th></tr></thead>
+						<tbody>
+							for _, rp := range d.Summary.Repos {
+								<tr>
+									<td class="mono">{ rp.Match }</td>
+									<td>
+										if len(rp.Roles) == 0 {
+											<span class="muted">None</span>
+										}
+										for _, rs := range rp.Roles {
+											<div>@roleText(rs.Role) <span class="muted">{ strings.Join(rs.Rules, ", ") }</span></div>
+										}
+									</td>
+									<td>
+										if rp.Unlock == webauth.RoleNone {
+											<span class="muted">Same as everywhere</span>
+										} else {
+											@roleText(rp.Unlock)
+										}
+									</td>
+									<td>
+										if rp.StopJob == webauth.RoleNone {
+											<span class="muted">Same as everywhere</span>
+										} else {
+											@roleText(rp.StopJob)
+										}
+									</td>
+									<td>
+										if rp.ApprovePolicies == webauth.RoleNone {
+											<span class="muted">Same as everywhere</span>
+										} else {
+											@roleText(rp.ApprovePolicies)
+										}
+									</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				</div>
+			</section>
+		}
+		if len(d.Repos) > 0 {
+			<section class="panel">
+				<header><h2>Your access by repository</h2><span class="muted">Repositories with pull requests or locks</span></header>
+				<div class="scroll">
+					<table class="tbl">
+						<thead><tr><th>Repository</th><th>Your role</th><th>Unlocking needs</th><th>You can unlock</th><th>Stopping jobs needs</th><th>You can stop jobs</th><th>Approving policies needs</th><th>Your role allows approving</th></tr></thead>
+						<tbody>
+							for _, ra := range d.Repos {
+								<tr>
+									<td class="mono">{ ra.ID }</td>
+									<td>@roleText(ra.Role)</td>
+									<td>@roleText(ra.NeedUnlock)</td>
+									<td>
+										if ra.CanUnlock {
+											@pill(toneOK, "Yes")
+										} else {
+											@pill(toneNeutral, "No")
+										}
+									</td>
+									<td>@roleText(ra.NeedStop)</td>
+									<td>
+										if ra.CanStop {
+											@pill(toneOK, "Yes")
+										} else {
+											@pill(toneNeutral, "No")
+										}
+									</td>
+									<td>@roleText(ra.NeedApprove)</td>
+									<td>
+										if ra.CanApprove {
+											@pill(toneOK, "Yes")
+										} else {
+											@pill(toneNeutral, "No")
+										}
+									</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				</div>
+			</section>
+		}
+	}
+}
+
+templ discardResultPage(m meta, res discardResult) {
+	@layout(m) {
+		<div class="head">
+			<div>
+				<h1>Some locks weren't unlocked</h1>
+				<p>Unlocked { itoa(len(res.Unlocked)) } and failed to unlock { itoa(len(res.Failed)) }. Check that the lock database is reachable, then try the failed ones again.</p>
+			</div>
+		</div>
+		<section class="panel" id="discard-result">
+			<header><h2>Not unlocked</h2></header>
+			<ul class="result-list">
+				for _, f := range res.Failed {
+					<li><span class="mono">{ f.Label }</span><br/><small class="bad-text">{ f.Err }</small></li>
+				}
+			</ul>
+			if len(res.Unlocked) > 0 {
+				<header><h2>Unlocked</h2><span class="muted">Their plans were discarded and the pull requests got a comment</span></header>
+				<ul class="result-list">
+					for _, u := range res.Unlocked {
+						<li class="mono">{ u }</li>
+					}
+				</ul>
+			}
+			if res.Missing > 0 {
+				<p class="capnote">{ itoa(res.Missing) } { plural(res.Missing, "lock was", "locks were") } already unlocked.</p>
+			}
+		</section>
+		<p><a class="btn" href={ templ.SafeURL(res.Return) }>Go back</a></p>
+	}
+}

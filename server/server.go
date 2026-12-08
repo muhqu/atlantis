@@ -44,6 +44,7 @@ import (
 	"github.com/runatlantis/atlantis/server/jobs"
 	"github.com/runatlantis/atlantis/server/metrics"
 	"github.com/runatlantis/atlantis/server/scheduled"
+	"github.com/runatlantis/atlantis/server/webui"
 
 	"github.com/gorilla/mux"
 	"github.com/runatlantis/atlantis/server/controllers"
@@ -128,7 +129,10 @@ type Server struct {
 	DisableGlobalApplyLock         bool
 	EnableProfilingAPI             bool
 	Experiments                    []string
-	database                       db.Database
+	// WebUI serves the experimental web UI at /ui when the web-ui
+	// experiment is enabled.
+	WebUI    *webui.Handler
+	database db.Database
 }
 
 // Config holds config for server that isn't passed in by the user.
@@ -455,6 +459,17 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		)
 	}
 
+	// The web UI can stop running jobs. Without it, nothing tracks processes
+	// and commands run exactly as before.
+	var jobProcesses *jobs.ProcessRegistry
+	// Maintenance windows are set in the web UI and kept in memory on this
+	// replica. Without the UI there are none.
+	var maintenance *locking.Maintenance
+	if slices.Contains(userConfig.Experiments, webUIExperiment) {
+		jobProcesses = jobs.NewProcessRegistry()
+		maintenance = locking.NewMaintenance()
+	}
+
 	apiAuth := terraform.APIAuth{
 		Username:    userConfig.TFDownloadUsername,
 		Password:    userConfig.TFDownloadPassword,
@@ -480,6 +495,9 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	// installed on our CI system where the unit tests run.
 	if err != nil && flag.Lookup("test.v") == nil {
 		return nil, fmt.Errorf("initializing %s: %w", userConfig.DefaultTFDistribution, err)
+	}
+	if terraformClient != nil {
+		terraformClient.TrackProcesses(jobProcesses)
 	}
 	markdownRenderer := events.NewMarkdownRenderer(
 		gitlabClient.SupportsCommonMark(),
@@ -671,6 +689,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		DefaultTFVersion:        defaultTfVersion,
 		TerraformBinDir:         terraformBinDir,
 		ProjectCmdOutputHandler: projectCmdOutputHandler,
+		Processes:               jobProcesses,
 	}
 	drainer := &events.Drainer{}
 	statusController := &controllers.StatusController{
@@ -685,6 +704,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		WorkingDir:       workingDir,
 		PreWorkflowHookRunner: runtime.DefaultPreWorkflowHookRunner{
 			OutputHandler: projectCmdOutputHandler,
+			Processes:     jobProcesses,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
 		Router:              router,
@@ -696,6 +716,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		WorkingDir:       workingDir,
 		PostWorkflowHookRunner: runtime.DefaultPostWorkflowHookRunner{
 			OutputHandler: projectCmdOutputHandler,
+			Processes:     jobProcesses,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
 		Router:              router,
@@ -817,6 +838,8 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	projectCommandRunner := &events.DefaultProjectCommandRunner{
+		Processes:               jobProcesses,
+		Maintenance:             maintenance,
 		VcsClient:               vcsClient,
 		VarFileAllowlistChecker: varFileAllowlistChecker,
 		Locker:                  projectLocker,
@@ -1025,6 +1048,18 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		}
 	}
 
+	if err := validateSignInExperiment(userConfig, globalCfg); err != nil {
+		return nil, err
+	}
+	accessPolicy, err := newAccessPolicy(globalCfg)
+	if err != nil {
+		return nil, err
+	}
+	var commentAccess events.CommentAccessChecker
+	if accessPolicy.EnforceInPRComments() {
+		commentAccess = accessPolicy
+	}
+
 	commandRunner := &events.DefaultCommandRunner{
 		VCSClient:                      vcsClient,
 		GithubPullGetter:               githubClient,
@@ -1049,6 +1084,8 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		PostWorkflowHooksCommandRunner: postWorkflowHooksCommandRunner,
 		PullStatusFetcher:              database,
 		TeamAllowlistChecker:           teamAllowlistChecker,
+		CommentAccess:                  commentAccess,
+		Maintenance:                    maintenance,
 		VarFileAllowlistChecker:        varFileAllowlistChecker,
 		CommitStatusUpdater:            commitStatusUpdater,
 	}
@@ -1116,9 +1153,13 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		ParallelPoolSize:                userConfig.ParallelPoolSize,
 	}
 
+	// driftResults stays a nil interface when detection is off, so the web
+	// UI can tell that drift detection is disabled.
+	var driftResults webui.DriftSource
 	if userConfig.EnableDriftDetection {
 		logger.Info("Drift detection is enabled")
 		driftStorage := drift.NewInMemoryStorage()
+		driftResults = driftStorage
 		apiController.DriftStorage = driftStorage
 		apiController.RemediationService = drift.NewInMemoryRemediationService(driftStorage)
 
@@ -1161,6 +1202,47 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		GithubOrg:           userConfig.GithubOrg,
 	}
 
+	var webUIHandler *webui.Handler
+	if slices.Contains(userConfig.Experiments, webUIExperiment) {
+		webAuth, err := newWebAuthManager(userConfig, parsedURL, logger, accessPolicy, signInConfig(globalCfg), os.Getenv)
+		if err != nil {
+			return nil, err
+		}
+		webUIHandler = &webui.Handler{
+			Store: &webui.LegacyStore{
+				Locks:          lockingClient,
+				DB:             database,
+				ApplyLocks:     applyLockingClient,
+				Jobs:           projectCmdOutputHandler,
+				Drainer:        drainer,
+				Version:        config.AtlantisVersion,
+				LockingBackend: userConfig.LockingDBType,
+				StartedAt:      time.Now(),
+				Experiments:    slices.Clone(userConfig.Experiments),
+				WorkingDir:     workingDir,
+				SharePlanDir:   userConfig.SharePlanDir,
+				Stops:          jobProcesses,
+				Maintenance:    maintenance,
+				PolicySets:     &globalCfg.PolicySets,
+				Drift:          driftResults,
+			},
+			Actions: &webui.LegacyActions{
+				Discarder:    locksController,
+				ApplyLocker:  applyLockingClient,
+				Stopper:      jobProcesses,
+				Maintenance:  maintenance,
+				PullStatuses: database,
+				Commenter:    vcsClient,
+				Commands:     commandRunner,
+				Logger:       logger,
+			},
+			BasePath: strings.TrimRight(parsedURL.Path, "/"),
+			Logger:   logger,
+			Auth:     webAuth,
+			Policy:   accessPolicy,
+		}
+	}
+
 	server := &Server{
 		AtlantisVersion:                config.AtlantisVersion,
 		AtlantisURL:                    parsedURL,
@@ -1196,6 +1278,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		ScheduledExecutorService:       scheduledExecutorService,
 		EnableProfilingAPI:             userConfig.EnableProfilingAPI,
 		Experiments:                    slices.Clone(userConfig.Experiments),
+		WebUI:                          webUIHandler,
 		database:                       database,
 	}
 
@@ -1212,9 +1295,17 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 // SetupRoutes registers all HTTP routes on the router.
 // Extracted from Start() to enable route registration testing.
 func (s *Server) SetupRoutes() {
-	s.Router.HandleFunc("/", s.Index).Methods("GET").MatcherFunc(func(r *http.Request, rm *mux.RouteMatch) bool {
+	// With web sign-in, the existing UI's pages lead to the new UI and its
+	// actions follow the same access policy, so there is one way in.
+	signIn := s.WebUI != nil && s.WebUI.Auth != nil
+	isIndex := func(r *http.Request, rm *mux.RouteMatch) bool {
 		return r.URL.Path == "/" || r.URL.Path == "/index.html"
-	})
+	}
+	if signIn {
+		s.Router.Handle("/", s.WebUI.RedirectToUI("")).Methods("GET").MatcherFunc(isIndex)
+	} else {
+		s.Router.HandleFunc("/", s.Index).Methods("GET").MatcherFunc(isIndex)
+	}
 	s.Router.HandleFunc("/healthz", s.Healthz).Methods("GET")
 	s.Router.HandleFunc("/readyz", s.Readyz).Methods("GET")
 	s.Router.HandleFunc("/status", s.StatusController.Get).Methods("GET")
@@ -1232,12 +1323,22 @@ func (s *Server) SetupRoutes() {
 		s.Router.HandleFunc("/api/drift/remediate", s.APIController.ListRemediationResults).Methods("GET")
 		s.Router.HandleFunc("/api/drift/remediate", s.APIController.Remediate).Methods("POST")
 	}
+	if slices.Contains(s.Experiments, webUIExperiment) && s.WebUI != nil {
+		s.WebUI.Register(s.Router)
+	}
 	s.Router.HandleFunc("/github-app/exchange-code", s.GithubAppController.ExchangeCode).Methods("GET")
 	s.Router.HandleFunc("/github-app/setup", s.GithubAppController.New).Methods("GET")
-	s.Router.HandleFunc("/locks", s.LocksController.DeleteLock).Methods("DELETE").Queries("id", "{id:.*}")
-	s.Router.HandleFunc("/lock", s.LocksController.GetLock).Methods("GET").
-		Queries(LockViewRouteIDQueryParam, fmt.Sprintf("{%s}", LockViewRouteIDQueryParam)).Name(LockViewRouteName)
-	s.Router.HandleFunc("/jobs/{job-id}", s.JobsController.GetProjectJobs).Methods("GET").Name(ProjectJobsViewRouteName)
+	if signIn {
+		s.Router.Handle("/locks", s.WebUI.ProtectUnlock(s.LocksController.DeleteLock)).Methods("DELETE").Queries("id", "{id:.*}")
+		s.Router.Handle("/lock", s.WebUI.RedirectToUI("/locks")).Methods("GET").
+			Queries(LockViewRouteIDQueryParam, fmt.Sprintf("{%s}", LockViewRouteIDQueryParam)).Name(LockViewRouteName)
+		s.Router.Handle("/jobs/{job-id}", s.WebUI.RedirectToUI("")).Methods("GET").Name(ProjectJobsViewRouteName)
+	} else {
+		s.Router.HandleFunc("/locks", s.LocksController.DeleteLock).Methods("DELETE").Queries("id", "{id:.*}")
+		s.Router.HandleFunc("/lock", s.LocksController.GetLock).Methods("GET").
+			Queries(LockViewRouteIDQueryParam, fmt.Sprintf("{%s}", LockViewRouteIDQueryParam)).Name(LockViewRouteName)
+		s.Router.HandleFunc("/jobs/{job-id}", s.JobsController.GetProjectJobs).Methods("GET").Name(ProjectJobsViewRouteName)
+	}
 	s.Router.HandleFunc("/jobs/{job-id}/ws", s.JobsController.GetProjectJobsWS).Methods("GET")
 
 	r, ok := s.StatsReporter.(prometheus.Reporter)
@@ -1245,8 +1346,13 @@ func (s *Server) SetupRoutes() {
 		s.Router.Handle(s.CommandRunner.GlobalCfg.Metrics.Prometheus.Endpoint, r.HTTPHandler())
 	}
 	if !s.DisableGlobalApplyLock {
-		s.Router.HandleFunc("/apply/lock", s.LocksController.LockApply).Methods("POST").Queries()
-		s.Router.HandleFunc("/apply/unlock", s.LocksController.UnlockApply).Methods("DELETE").Queries()
+		if signIn {
+			s.Router.Handle("/apply/lock", s.WebUI.ProtectLockApplies(s.LocksController.LockApply)).Methods("POST")
+			s.Router.Handle("/apply/unlock", s.WebUI.ProtectLockApplies(s.LocksController.UnlockApply)).Methods("DELETE")
+		} else {
+			s.Router.HandleFunc("/apply/lock", s.LocksController.LockApply).Methods("POST").Queries()
+			s.Router.HandleFunc("/apply/unlock", s.LocksController.UnlockApply).Methods("DELETE").Queries()
+		}
 	}
 
 	if s.EnableProfilingAPI {

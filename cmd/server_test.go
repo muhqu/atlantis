@@ -81,7 +81,7 @@ var testFlags = map[string]any{
 	DiscardApprovalOnPlanFlag:        true,
 	EmojiReaction:                    "eyes",
 	ExecutableName:                   "atlantis",
-	ExperimentsFlag:                  []string{"api", "drift-detection"},
+	ExperimentsFlag:                  []string{"api", "drift-detection", "web-ui"},
 	FailOnPreWorkflowHookError:       false,
 	GHAllowMergeableBypassApply:      false,
 	GHHostnameFlag:                   "ghhostname",
