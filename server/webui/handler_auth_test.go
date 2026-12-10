@@ -4,6 +4,7 @@
 package webui_test
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -199,6 +200,38 @@ func TestSignIn_SignOut(t *testing.T) {
 	Ok(t, err)
 	resp3.Body.Close()
 	Equals(t, http.StatusForbidden, resp3.StatusCode)
+}
+
+func TestSignIn_AdminApplyLockActionsRespectServerSetting(t *testing.T) {
+	cases := []struct {
+		name       string
+		enabled    bool
+		locked     bool
+		err        error
+		wantStatus int
+		wantCalls  int
+	}{
+		{"enabled", true, false, nil, http.StatusSeeOther, 1},
+		{"disabled", false, false, nil, http.StatusNotFound, 0},
+		{"disabled with existing lock", false, true, nil, http.StatusNotFound, 0},
+		{"database unavailable", true, false, errors.New("lock database unavailable"), http.StatusServiceUnavailable, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := sampleStore()
+			actions := &fakeActions{}
+			srv, idp := newSignInServer(t, store, actions)
+			b := newBrowser(t, srv.URL)
+			signIn(t, b, idp, map[string]any{"sub": "a", "groups": []string{"platform-admins"}})
+			store.apply = webui.ApplyLock{Enabled: tc.enabled, Locked: tc.locked}
+			store.applyErr = tc.err
+
+			Equals(t, tc.wantStatus, b.post(t, "/ui/applies/lock", nil).StatusCode)
+			Equals(t, tc.wantStatus, b.post(t, "/ui/applies/unlock", nil).StatusCode)
+			Equals(t, tc.wantCalls, actions.locked)
+			Equals(t, tc.wantCalls, actions.unlocked)
+		})
+	}
 }
 
 func TestSignIn_AccountWithoutRoleIsTurnedAway(t *testing.T) {

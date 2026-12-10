@@ -752,7 +752,24 @@ func lockHeldBy(l Lock, repo Repository, num int) bool {
 	return l.PullNum == num && l.Repo.FullName == repo.FullName && sameHost(l.Repo.VCSHost, repo.VCSHost)
 }
 
+func (h *Handler) requireApplyLockEnabled(w http.ResponseWriter, r *http.Request) bool {
+	lock, err := h.Store.ApplyLock(r.Context())
+	if err != nil {
+		h.fail(w, r, "checking the global apply lock", err)
+		return false
+	}
+	if !lock.Enabled {
+		h.Logger.Warn("web ui apply lock action rejected because the global apply lock is disabled %s", auditFields(r))
+		http.Error(w, "The global apply lock is disabled on this server.", http.StatusNotFound)
+		return false
+	}
+	return true
+}
+
 func (h *Handler) lockApplies(w http.ResponseWriter, r *http.Request) {
+	if !h.requireApplyLockEnabled(w, r) {
+		return
+	}
 	if err := h.Actions.LockApplies(); err != nil {
 		h.Logger.Err("web ui locking applies: %s", err)
 		http.Error(w, fmt.Sprintf("Locking applies failed: %s. Check the lock database, then try again.", err), http.StatusInternalServerError)
@@ -763,6 +780,9 @@ func (h *Handler) lockApplies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) unlockApplies(w http.ResponseWriter, r *http.Request) {
+	if !h.requireApplyLockEnabled(w, r) {
+		return
+	}
 	if err := h.Actions.UnlockApplies(); err != nil {
 		h.Logger.Err("web ui unlocking applies: %s", err)
 		http.Error(w, fmt.Sprintf("Unlocking applies failed: %s. Check the lock database, then try again.", err), http.StatusInternalServerError)

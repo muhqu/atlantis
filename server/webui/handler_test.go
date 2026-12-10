@@ -28,6 +28,7 @@ type fakeStore struct {
 	locks    []webui.Lock
 	jobs     []webui.Job
 	apply    webui.ApplyLock
+	applyErr error
 	logs     map[string][]string
 	liveLogs map[string]chan webui.LogLine
 	plans    map[webui.ProjectRef]*webui.ProjectPlan
@@ -89,7 +90,7 @@ func (f *fakeStore) GetPolicies(ctx context.Context, repo webui.Repository, num 
 	return nil, nil
 }
 func (f *fakeStore) ListLocks(context.Context) ([]webui.Lock, error)    { return f.locks, f.err }
-func (f *fakeStore) ApplyLock(context.Context) (webui.ApplyLock, error) { return f.apply, nil }
+func (f *fakeStore) ApplyLock(context.Context) (webui.ApplyLock, error) { return f.apply, f.applyErr }
 func (f *fakeStore) ListMaintenance(context.Context) []webui.MaintenanceWindow {
 	return f.maint
 }
